@@ -1,0 +1,162 @@
+name: senior-users
+
+x-dev-env: &dev-env
+  APP_ENV: ${APP_ENV:-development}
+  APP_HOST: ${APP_HOST:-0.0.0.0}
+  APP_PORT: ${APP_PORT:-8000}
+  POSTGRES_DB: ${POSTGRES_DB:-users_db}
+  POSTGRES_USER: ${POSTGRES_USER:-users_app}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-users_app_password}
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: 5432
+  REDIS_HOST: redis
+  REDIS_PORT: 6379
+  REDIS_DB: ${REDIS_DB:-0}
+  # Только для локальной разработки: APP_ENV=development. В любом другом
+  # окружении приложение откажется стартовать с этим значением (core/config.py).
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-insecure-jwt-secret-change-me}
+  JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+  JWT_ACCESS_TOKEN_EXPIRE_MINUTES: ${JWT_ACCESS_TOKEN_EXPIRE_MINUTES:-30}
+  REGISTER_RATE_LIMIT_REQUESTS: ${REGISTER_RATE_LIMIT_REQUESTS:-5}
+  REGISTER_RATE_LIMIT_WINDOW_SECONDS: ${REGISTER_RATE_LIMIT_WINDOW_SECONDS:-60}
+  TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-[]}
+  PASSWORD_HASHING_CONCURRENCY: ${PASSWORD_HASHING_CONCURRENCY:-4}
+  REDIS_TIMEOUT_SECONDS: ${REDIS_TIMEOUT_SECONDS:-2.0}
+  READINESS_TIMEOUT_SECONDS: ${READINESS_TIMEOUT_SECONDS:-2.0}
+  # Не берётся из .env намеренно: разрушающая очистка не должна включаться
+  # для dev-контура ни при какой конфигурации разработчика.
+  ALLOW_TEST_DATABASE_RESET: "false"
+
+# Значения тестового контура зафиксированы здесь и не зависят от .env
+# разработчика: тесты обязаны ходить только в users_test_db на postgres_test.
+x-test-env: &test-env
+  APP_ENV: test
+  POSTGRES_DB: users_test_db
+  POSTGRES_USER: users_test
+  POSTGRES_PASSWORD: users_test_password
+  POSTGRES_HOST: postgres_test
+  POSTGRES_PORT: 5432
+  REDIS_HOST: redis_test
+  REDIS_PORT: 6379
+  REDIS_DB: 0
+  JWT_SECRET_KEY: test-only-secret-key
+  JWT_ALGORITHM: HS256
+  JWT_ACCESS_TOKEN_EXPIRE_MINUTES: 5
+  REGISTER_RATE_LIMIT_REQUESTS: 3
+  REGISTER_RATE_LIMIT_WINDOW_SECONDS: 2
+  TRUSTED_PROXY_IPS: "[]"
+  ALLOW_TEST_DATABASE_RESET: "true"
+
+services:
+  postgres:
+    image: postgres:16.6-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-users_db}
+      POSTGRES_USER: ${POSTGRES_USER:-users_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-users_app_password}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-users_app} -d ${POSTGRES_DB:-users_db}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4.1-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 3s
+    restart: unless-stopped
+
+  # Отдельный одноразовый сервис: миграции применяются предсказуемо и ровно
+  # один раз, приложение стартует только после его успешного завершения.
+  migrate:
+    build:
+      context: .
+      target: runtime
+    command: ["alembic", "upgrade", "head"]
+    environment: *dev-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  app:
+    build:
+      context: .
+      target: runtime
+    environment: *dev-env
+    # Внутри контейнера uvicorn слушает тот же APP_PORT, поэтому переменная
+    # означает ровно одно и то же снаружи и внутри.
+    ports:
+      - "${APP_PORT:-8000}:${APP_PORT:-8000}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - 'import os, urllib.request; urllib.request.urlopen("http://127.0.0.1:" + os.environ["APP_PORT"] + "/health")'
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  postgres_test:
+    image: postgres:16.6-alpine
+    profiles: ["test"]
+    environment:
+      POSTGRES_DB: users_test_db
+      POSTGRES_USER: users_test
+      POSTGRES_PASSWORD: users_test_password
+    volumes:
+      - postgres_test_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U users_test -d users_test_db"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 3s
+
+  redis_test:
+    image: redis:7.4.1-alpine
+    profiles: ["test"]
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 2s
+
+  tests:
+    build:
+      context: .
+      target: test
+    profiles: ["test"]
+    environment: *test-env
+    depends_on:
+      postgres_test:
+        condition: service_healthy
+      redis_test:
+        condition: service_healthy
+    command: ["sh", "-c", "alembic upgrade head && pytest"]
+
+volumes:
+  postgres_data:
+  postgres_test_data:
